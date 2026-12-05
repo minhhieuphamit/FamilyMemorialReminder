@@ -6,14 +6,14 @@ import { createApp } from '../src/api';
 import { handleZaloUpdate, type ZaloUpdate } from '../src/bot/handler';
 import { parseMessage } from '../src/bot/parser';
 import { buildReply } from '../src/bot/replies';
-import { createChat, updateChat } from '../src/database/chats-repo';
-import { createEvent } from '../src/database/events-repo';
+import { createChat, listChats, updateChat } from '../src/database/chats-repo';
+import { createEvent, getEvent } from '../src/database/events-repo';
 import { createFamily, deleteFamily } from '../src/database/families-repo';
 import { BotApiError } from '../src/services/bot-api';
 import { zaloSender } from '../src/services/channel-senders';
 import { filterByFamily, filterByScope } from '../src/services/memorial-service';
 import { formatReminderMessage } from '../src/services/message-format';
-import { runReminders } from '../src/services/notification-service';
+import { runReminders, sendManualReminder } from '../src/services/notification-service';
 import { createZaloClient } from '../src/services/zalo-client';
 import type { MemorialEventInput } from '../src/types/domain';
 import type { Env } from '../src/types/env';
@@ -245,6 +245,60 @@ describe('Gửi qua Zalo', () => {
     failures.clear();
     await runReminders(db, { zalo: zalo.sender }, DUE_DAY);
     expect(zalo.sent).toHaveLength(1);
+  });
+
+  it('lịch sử ghi tên người nhận và nguồn gửi', async () => {
+    await runReminders(db, { telegram: makeFakeSender().sender, zalo: makeFakeSender().sender }, DUE_DAY);
+    await runReminders(db, { zalo: makeFakeSender().sender }, DUE_DAY, { force: true });
+    const { results } = await db.prepare('SELECT channel, chat_title, source FROM notification_logs ORDER BY id').all();
+    expect(results).toEqual([
+      { channel: 'telegram', chat_title: 'TG', source: 'cron' },
+      { channel: 'zalo', chat_title: 'Zalo', source: 'cron' },
+      { channel: 'zalo', chat_title: 'Zalo', source: 'manual' },
+    ]);
+  });
+
+  it('gửi nhắc thủ công tới chat đã chọn: cron sau đó không gửi trùng chat đó, chat khác vẫn nhận', async () => {
+    const tg = makeFakeSender();
+    const zalo = makeFakeSender();
+    const event = (await getEvent(db, 1))!;
+    const zaloChat = (await listChats(db)).filter((chat) => chat.channel === 'zalo');
+    const results = await sendManualReminder(db, { telegram: tg.sender, zalo: zalo.sender }, event, zaloChat, DUE_DAY);
+    expect(results).toEqual([{ chatRowId: zaloChat[0].id, channel: 'zalo', title: 'Zalo', ok: true }]);
+    expect(zalo.sent[0].text).toContain('3 ngày');
+
+    const cron = await runReminders(db, { telegram: tg.sender, zalo: zalo.sender }, DUE_DAY);
+    expect(cron).toMatchObject({ sent: 1, skipped: 1 });
+    expect(zalo.sent).toHaveLength(1);
+    expect(tg.sent).toHaveLength(1);
+  });
+
+  it('gửi nhắc thủ công lần nữa thì gửi lại và thêm dòng lịch sử, lỗi được trả về theo từng người nhận', async () => {
+    const failures = new Map<string, BotApiError>();
+    const zalo = makeFakeSender(failures);
+    const event = (await getEvent(db, 1))!;
+    const chats = await listChats(db);
+    await sendManualReminder(db, { zalo: zalo.sender }, event, chats, DUE_DAY);
+    failures.set('abc.xyz', new BotApiError('Quota exceeded', 429, true));
+    const second = await sendManualReminder(db, { zalo: zalo.sender }, event, chats, DUE_DAY);
+    expect(second).toEqual([
+      { chatRowId: chats[0].id, channel: 'telegram', title: 'TG', ok: false, error: 'Chưa cấu hình token cho telegram' },
+      { chatRowId: chats[1].id, channel: 'zalo', title: 'Zalo', ok: false, error: 'Quota exceeded' },
+    ]);
+    const { results } = await db.prepare('SELECT dedupe_key, status, source FROM notification_logs ORDER BY id').all();
+    expect(results).toEqual([
+      { dedupe_key: '1:2026-09-25:3:zalo:abc.xyz', status: 'sent', source: 'manual' },
+      { dedupe_key: null, status: 'failed', source: 'manual' },
+    ]);
+  });
+
+  it('gửi nhắc thủ công ngoài mốc nhắc dùng số ngày còn lại thật', async () => {
+    const zalo = makeFakeSender();
+    const event = (await getEvent(db, 1))!;
+    const chats = (await listChats(db)).filter((chat) => chat.channel === 'zalo');
+    await sendManualReminder(db, { zalo: zalo.sender }, event, chats, VN_7AM('2026-09-20'));
+    const { results } = await db.prepare('SELECT occurrence_date, days_before FROM notification_logs').all();
+    expect(results).toEqual([{ occurrence_date: '2026-09-25', days_before: 5 }]);
   });
 
   it('tin dài được chia dưới giới hạn 2000 ký tự của Zalo', async () => {

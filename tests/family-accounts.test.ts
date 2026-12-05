@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/api';
 import { handleZaloUpdate } from '../src/bot/handler';
 import { createChat, listChats } from '../src/database/chats-repo';
-import { createEvent } from '../src/database/events-repo';
+import { createEvent, listEvents } from '../src/database/events-repo';
 import { createFamily, setAccount } from '../src/database/families-repo';
 import { saveFamilyReminderConfig } from '../src/database/settings-repo';
 import { runReminders } from '../src/services/notification-service';
@@ -386,6 +386,42 @@ describe('Tài khoản gia đình', () => {
       expect(await (await get('/api/notifications/logs', noiCookie)).text()).toContain('Ông Bên Nội');
       const adminLogs = await getJson<{ total: number }>('/api/notifications/logs', adminCookie);
       expect(adminLogs.total).toBe(3);
+    });
+
+    it('gửi nhắc thủ công chỉ được ngày giỗ và chat của gia đình mình', async () => {
+      const own = await createChat(db, { chatId: '111', title: 'Chat nội', canQuery: true, receiveNotifications: true, allFamilies: false, familyIds: [noi] });
+      const other = await createChat(db, { chatId: '222', title: 'Chat ngoại', canQuery: true, receiveNotifications: true, allFamilies: false, familyIds: [ngoai] });
+
+      expect((await send('/api/notifications/remind', noiCookie, { eventId: ngoaiEvent })).status).toBe(404);
+      expect((await send('/api/notifications/remind', noiCookie, { eventId: noiEvent, chatIds: [other!.id] })).status).toBe(400);
+      expect((await send('/api/notifications/remind', noiCookie, { eventId: noiEvent, chatIds: 'all' })).status).toBe(400);
+
+      // Môi trường test không có token nên chỉ kiểm tra được ai là người nhận.
+      const { results } = await (await send('/api/notifications/remind', noiCookie, { eventId: noiEvent })).json<{ results: { chatRowId: number; ok: boolean }[] }>();
+      expect(results).toMatchObject([{ chatRowId: own!.id, ok: false }]);
+    });
+
+    it('ngày giỗ chưa xếp gia đình chỉ gửi thủ công được tới chat xem mọi gia đình', async () => {
+      const all = await createChat(db, { chatId: '333', title: '', canQuery: true, receiveNotifications: true });
+      await createChat(db, { chatId: '111', title: '', canQuery: true, receiveNotifications: true, allFamilies: false, familyIds: [noi] });
+      const unassigned = (await listEvents(db)).find((e) => e.familyId === null)!;
+      const { results } = await (await send('/api/notifications/remind', adminCookie, { eventId: unassigned.id })).json<{ results: { chatRowId: number }[] }>();
+      expect(results.map((r) => r.chatRowId)).toEqual([all!.id]);
+    });
+
+    it('lịch sử không lộ tên chat dùng chung với gia đình khác', async () => {
+      await send('/api/chats', noiCookie, { chatId: '111', title: 'Tên riêng nhà nội' });
+      await send('/api/chats', ngoaiCookie, { chatId: '111' });
+      await send('/api/chats', noiCookie, { chatId: '444', title: 'Chat riêng nhà nội' });
+      await runReminders(db, { telegram: makeFakeSender().sender }, DUE_DAY);
+
+      // Như trang Kênh gửi: chat dùng chung không hiện tên với gia đình nào, chat riêng thì hiện.
+      const ngoaiLogs = await getJson<{ logs: { chatTitle: string; chatRowId: number | null }[] }>('/api/notifications/logs', ngoaiCookie);
+      expect(ngoaiLogs.logs).toMatchObject([{ chatTitle: '' }]);
+      expect(ngoaiLogs.logs[0].chatRowId).not.toBeNull();
+      const noiLogs = await (await get('/api/notifications/logs', noiCookie)).text();
+      expect(noiLogs).toContain('Chat riêng nhà nội');
+      expect(noiLogs).not.toContain('Tên riêng nhà nội');
     });
   });
 

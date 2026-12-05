@@ -1,4 +1,4 @@
-import type { Channel, NotificationLog, NotificationStatus } from '../types/domain';
+import type { Channel, NotificationLog, NotificationSource, NotificationStatus } from '../types/domain';
 
 export const MAX_SEND_ATTEMPTS = 5;
 /** Dòng kẹt ở 'sending' quá lâu (Worker bị dừng giữa chừng) được phép gửi lại. */
@@ -7,6 +7,7 @@ const STALE_SENDING_MS = 15 * 60 * 1000;
 interface LogRow {
   id: number;
   kind: NotificationLog['kind'];
+  source: NotificationSource;
   channel: Channel;
   event_id: number | null;
   event_name: string;
@@ -14,6 +15,8 @@ interface LogRow {
   days_before: number | null;
   scheduled_date: string;
   chat_id: string;
+  chat_title: string;
+  chat_row_id: number | null;
   status: NotificationStatus;
   attempts: number;
   error_message: string | null;
@@ -25,6 +28,7 @@ function toLog(row: LogRow): NotificationLog {
   return {
     id: row.id,
     kind: row.kind,
+    source: row.source,
     channel: row.channel,
     eventId: row.event_id,
     eventName: row.event_name,
@@ -32,6 +36,8 @@ function toLog(row: LogRow): NotificationLog {
     daysBefore: row.days_before,
     scheduledDate: row.scheduled_date,
     chatId: row.chat_id,
+    chatTitle: row.chat_title,
+    chatRowId: row.chat_row_id,
     status: row.status,
     attempts: row.attempts,
     errorMessage: row.error_message,
@@ -49,6 +55,7 @@ export interface ClaimRequest {
   scheduledDate: string;
   channel: Channel;
   chatId: string;
+  chatTitle: string;
   familyId: number | null;
 }
 
@@ -61,6 +68,7 @@ export async function claimReminders(
   db: D1Database,
   requests: ClaimRequest[],
   now: Date,
+  source: NotificationSource = 'cron',
 ): Promise<Map<string, number>> {
   const claimed = new Map<string, number>();
   if (requests.length === 0) return claimed;
@@ -71,11 +79,11 @@ export async function claimReminders(
     db
       .prepare(
         `INSERT INTO notification_logs
-           (dedupe_key, kind, channel, event_id, family_id, event_name, occurrence_date, days_before, scheduled_date, chat_id, status)
-         VALUES (?, 'reminder', ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+           (dedupe_key, kind, source, channel, event_id, family_id, event_name, occurrence_date, days_before, scheduled_date, chat_id, chat_title, status)
+         VALUES (?, 'reminder', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
          ON CONFLICT (dedupe_key) DO NOTHING`,
       )
-      .bind(r.dedupeKey, r.channel, r.eventId, r.familyId, r.eventName, r.occurrenceDate, r.daysBefore, r.scheduledDate, r.chatId),
+      .bind(r.dedupeKey, source, r.channel, r.eventId, r.familyId, r.eventName, r.occurrenceDate, r.daysBefore, r.scheduledDate, r.chatId, r.chatTitle),
     db
       .prepare(
         `UPDATE notification_logs
@@ -108,11 +116,11 @@ export async function insertResendLogs(db: D1Database, requests: ClaimRequest[],
       db
         .prepare(
           `INSERT INTO notification_logs
-             (kind, channel, event_id, family_id, event_name, occurrence_date, days_before, scheduled_date, chat_id, status, attempts, retryable, last_attempt_at)
-           VALUES ('reminder', ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, 0, ?)
+             (kind, source, channel, event_id, family_id, event_name, occurrence_date, days_before, scheduled_date, chat_id, chat_title, status, attempts, retryable, last_attempt_at)
+           VALUES ('reminder', 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, 0, ?)
            RETURNING id`,
         )
-        .bind(r.channel, r.eventId, r.familyId, r.eventName, r.occurrenceDate, r.daysBefore, r.scheduledDate, r.chatId, now.toISOString()),
+        .bind(r.channel, r.eventId, r.familyId, r.eventName, r.occurrenceDate, r.daysBefore, r.scheduledDate, r.chatId, r.chatTitle, now.toISOString()),
     ),
   );
   results.forEach((result, index) => ids.set(requests[index].dedupeKey, result.results[0].id));
@@ -146,19 +154,20 @@ export async function markLogsFailed(db: D1Database, ids: number[], error: strin
 
 export async function insertTestLog(
   db: D1Database,
-  entry: { channel: Channel; familyId: number | null; chatId: string; scheduledDate: string; status: 'sent' | 'failed'; error: string | null; messageId: string | null; now: Date },
+  entry: { channel: Channel; familyId: number | null; chatId: string; chatTitle: string; scheduledDate: string; status: 'sent' | 'failed'; error: string | null; messageId: string | null; now: Date },
 ): Promise<void> {
   await db
     .prepare(
       `INSERT INTO notification_logs
-         (kind, channel, family_id, event_name, scheduled_date, chat_id, status, attempts, retryable, provider_message_id, error_message, last_attempt_at, sent_at)
-       VALUES ('test', ?, ?, 'Tin nhắn thử', ?, ?, ?, 1, 0, ?, ?, ?, ?)`,
+         (kind, source, channel, family_id, event_name, scheduled_date, chat_id, chat_title, status, attempts, retryable, provider_message_id, error_message, last_attempt_at, sent_at)
+       VALUES ('test', 'manual', ?, ?, 'Tin nhắn thử', ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)`,
     )
     .bind(
       entry.channel,
       entry.familyId,
       entry.scheduledDate,
       entry.chatId,
+      entry.chatTitle,
       entry.status,
       entry.messageId,
       entry.error,
@@ -175,19 +184,23 @@ export async function listLogs(
   const conditions: string[] = [];
   const params: (string | number)[] = [];
   if (opts.status) {
-    conditions.push('status = ?');
+    conditions.push('l.status = ?');
     params.push(opts.status);
   }
   if (opts.familyId != null) {
-    conditions.push('family_id = ?');
+    conditions.push('l.family_id = ?');
     params.push(opts.familyId);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const [rows, count] = await db.batch<LogRow | { total: number }>([
     db
-      .prepare(`SELECT * FROM notification_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .prepare(
+        `SELECT l.*, c.id AS chat_row_id FROM notification_logs l
+         LEFT JOIN chats c ON c.channel = l.channel AND c.chat_id = l.chat_id
+         ${where} ORDER BY l.id DESC LIMIT ? OFFSET ?`,
+      )
       .bind(...params, opts.pageSize, (opts.page - 1) * opts.pageSize),
-    db.prepare(`SELECT COUNT(*) AS total FROM notification_logs ${where}`).bind(...params),
+    db.prepare(`SELECT COUNT(*) AS total FROM notification_logs l ${where}`).bind(...params),
   ]);
   return {
     logs: (rows.results as LogRow[]).map(toLog),

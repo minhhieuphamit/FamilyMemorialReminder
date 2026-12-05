@@ -103,10 +103,13 @@ export interface ReminderSetting {
 }
 
 export type NotificationStatus = 'pending' | 'sending' | 'sent' | 'failed';
+/** cron: lượt gửi tự động. manual: do người dùng bấm trên website. */
+export type NotificationSource = 'cron' | 'manual';
 
 export interface NotificationLog {
   id: number;
   kind: 'reminder' | 'test';
+  source: NotificationSource;
   channel: Channel;
   eventId: number | null;
   eventName: string;
@@ -114,11 +117,24 @@ export interface NotificationLog {
   daysBefore: number | null;
   scheduledDate: string;
   chatId: string;
+  /** Tên người nhận lúc gửi. Rỗng nếu chat chưa đặt tên, hoặc bị ẩn với tài khoản gia đình khi chat dùng chung. */
+  chatTitle: string;
+  /** id của chat hiện tại cùng Chat ID; null nếu chat đã bị xóa. Dùng cho nút Gửi lại. */
+  chatRowId: number | null;
   status: NotificationStatus;
   attempts: number;
   errorMessage: string | null;
   sentAt: string | null;
   createdAt: string;
+}
+
+/** Kết quả gửi nhắc thủ công tới một người nhận. */
+export interface ManualSendResult {
+  chatRowId: number;
+  channel: Channel;
+  title: string;
+  ok: boolean;
+  error?: string;
 }
 
 /** Sự kiện kèm dữ liệu đã tính, trả về cho frontend. */

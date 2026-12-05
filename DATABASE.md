@@ -62,6 +62,8 @@ Không lưu ngày dương của từng năm: ngày dương luôn được tính 
 | `days_before` | Mốc nhắc |
 | `scheduled_date` | Ngày chạy nhắc |
 | `chat_id` | Người nhận |
+| `chat_title` | Tên người nhận lúc gửi, giữ lại khi chat bị đổi tên hoặc xóa |
+| `source` | `cron` (tự động) hoặc `manual` (Chạy ngay, Gửi nhắc ngay, Gửi lại, tin thử) |
 | `status` | `pending`, `sending`, `sent`, `failed` |
 | `attempts` | Số lần đã thử |
 | `retryable` | 0 với lỗi vĩnh viễn |
@@ -98,7 +100,7 @@ Mỗi lượt chạy làm trong một transaction của D1 cho từng chat:
 
 Chỉ lượt nhận được `id` mới gửi. Dòng đã `sent` không bao giờ khớp, nên cron chạy lại hay hai lượt chạy song song đều không gửi trùng.
 
-Ngoại lệ duy nhất là nút **Chạy ngay** trên website: mỗi lần bấm đều gửi lại, ghi thêm một dòng lịch sử có `dedupe_key` NULL. Nhắc chưa từng gửi vẫn được đánh dấu như thường, nên cron sau đó không gửi thêm.
+Ngoại lệ là các nút gửi thủ công trên website: **Chạy ngay**, **Gửi nhắc ngay** ở trang ngày giỗ và **Gửi lại** ở trang Lịch sử. Mỗi lần bấm đều gửi lại, ghi thêm một dòng lịch sử có `dedupe_key` NULL. Nhắc chưa từng gửi vẫn được đánh dấu như thường, nên cron sau đó không gửi thêm.
 
 Điểm còn lại: nếu Worker bị dừng đúng lúc sau khi Telegram nhận tin và trước khi ghi `sent`, dòng sẽ kẹt ở `sending` và được gửi lại sau 15 phút. Ứng dụng chọn thà nhắc hai lần trong trường hợp cực hiếm này còn hơn bỏ sót ngày giỗ.
 

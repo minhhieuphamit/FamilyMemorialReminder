@@ -6,8 +6,8 @@ import { insertTestLog, listLogs } from '../database/logs-repo';
 import { familyScope, requireAdmin, visibleEvents } from '../middleware/auth';
 import { CardRenderError, createCardProvider, isCardConfigured, renderCardOnce } from '../services/card-image';
 import { createSenders } from '../services/channel-senders';
-import { nearestItems } from '../services/memorial-service';
-import { runReminders } from '../services/notification-service';
+import { filterByScope, nearestItems } from '../services/memorial-service';
+import { ManualReminderError, runReminders, sendManualReminder } from '../services/notification-service';
 import { createTelegramClient } from '../services/telegram-client';
 import { createZaloClient } from '../services/zalo-client';
 import { CHANNELS, type Channel, type ChannelStatus, type NotificationChat, type NotificationStatus } from '../types/domain';
@@ -245,7 +245,7 @@ channelRoutes.post('/chats/test', async (c) => {
     } catch (err) {
       error = errorMessage(err);
     }
-    await insertTestLog(c.env.DB, { channel: chat.channel, familyId, chatId: chat.chatId, scheduledDate: today, status: error ? 'failed' : 'sent', error, messageId, now });
+    await insertTestLog(c.env.DB, { channel: chat.channel, familyId, chatId: chat.chatId, chatTitle: chat.title, scheduledDate: today, status: error ? 'failed' : 'sent', error, messageId, now });
     results.push({ chatId: chat.chatId, ok: error === null, error: error ?? undefined });
   }
   return c.json({ results });
@@ -259,6 +259,33 @@ channelRoutes.post('/notifications/run-now', async (c) => {
     cards: createCardProvider(c.env),
   });
   return c.json({ result });
+});
+
+// Gửi ngay nhắc của một ngày giỗ tới các chat đã chọn, hoặc mọi chat nhận thông báo thấy được ngày giỗ đó.
+channelRoutes.post('/notifications/remind', async (c) => {
+  const body = await c.req.json<{ eventId?: unknown; chatIds?: unknown }>().catch(() => null);
+  const event = (await visibleEvents(c)).find((e) => e.id === body?.eventId);
+  if (!event) return c.json({ error: 'Không tìm thấy ngày giỗ' }, 404);
+  const chatIds = Array.isArray(body?.chatIds) && body.chatIds.every((id) => Number.isInteger(id)) ? (body.chatIds as number[]) : null;
+  if (body?.chatIds !== undefined && !chatIds) return c.json({ error: 'Danh sách người nhận không hợp lệ' }, 400);
+
+  // Dùng chat gốc để ghi đúng tên người nhận; quyền xem theo gia đình vẫn kiểm tra bằng phạm vi của chat.
+  const familyId = familyScope(c);
+  const eligible = (await listChats(c.env.DB)).filter(
+    (chat) => (familyId === null || chat.familyIds.includes(familyId)) && filterByScope([event], chat).length > 0,
+  );
+  const targets = chatIds ? eligible.filter((chat) => chatIds.includes(chat.id)) : eligible.filter((chat) => chat.receiveNotifications);
+  if (targets.length === 0) return c.json({ error: 'Không có người nhận nào thấy được ngày giỗ này' }, 400);
+
+  try {
+    const results = await sendManualReminder(c.env.DB, createSenders(c.env), event, targets, new Date(), createCardProvider(c.env));
+    // Tài khoản gia đình không thấy tên chat dùng chung với gia đình khác.
+    const titles = new Map(eligible.map((chat) => [chat.id, familyId === null ? chat.title : viewForFamily(chat, familyId).title]));
+    return c.json({ results: results.map((r) => ({ ...r, title: titles.get(r.chatRowId) ?? '' })) });
+  } catch (err) {
+    if (err instanceof ManualReminderError) return c.json({ error: err.message }, 400);
+    throw err;
+  }
 });
 
 // Xem thử ảnh thiệp bằng ngày giỗ gần nhất của tài khoản đang đăng nhập.
@@ -288,6 +315,14 @@ channelRoutes.get('/notifications/logs', async (c) => {
   const status = statusParam && STATUSES.includes(statusParam) ? statusParam : undefined;
   const requestedSize = Number(c.req.query('pageSize'));
   const pageSize = [10, 20, 50].includes(requestedSize) ? requestedSize : 10;
-  const { logs, total } = await listLogs(c.env.DB, { page, pageSize, status, familyId: familyScope(c) });
-  return c.json({ logs, total, page, pageSize });
+  const familyId = familyScope(c);
+  const { logs, total } = await listLogs(c.env.DB, { page, pageSize, status, familyId });
+  if (familyId === null) return c.json({ logs, total, page, pageSize });
+  // Như trang Kênh gửi: tài khoản gia đình chỉ thấy tên và dùng được chat của gia đình mình.
+  const own = new Map((await chatsForFamily(c.env.DB, familyId)).map((chat) => [chat.id, chat]));
+  const scoped = logs.map((log) => {
+    const chat = log.chatRowId === null ? undefined : own.get(log.chatRowId);
+    return { ...log, chatTitle: chat?.editable ? log.chatTitle : '', chatRowId: chat ? log.chatRowId : null };
+  });
+  return c.json({ logs: scoped, total, page, pageSize });
 });

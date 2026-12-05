@@ -6,6 +6,7 @@ import { formatDateVN, parseISODate, todayInVietnam } from '../../../src/utils/d
 import { solarToLunar } from '../../../src/utils/lunar-calendar';
 import { adjustmentNote } from '../components/EventRow';
 import { LunarDatePicker, type LunarValue } from '../components/LunarDatePicker';
+import { RemindDialog } from '../components/RemindDialog';
 import { ConfirmDialog, ErrorBox, Loading, Notice, PageHeader, Toggle, useToast } from '../components/ui';
 import { api, ApiError, useApi } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -145,6 +146,7 @@ export function EventForm() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [remindOpen, setRemindOpen] = useState(false);
 
   useEffect(() => {
     if (data) setForm(fromEvent(data.event));
@@ -368,6 +370,11 @@ export function EventForm() {
           <button type="button" className="btn w-full" onClick={() => navigate(-1)}>
             Hủy
           </button>
+          {data && (
+            <button type="button" className="btn w-full" onClick={() => setRemindOpen(true)}>
+              Gửi nhắc ngay
+            </button>
+          )}
           {id && (
             <button type="button" className="btn btn-danger w-full" onClick={() => setConfirmDelete(true)}>
               Xóa ngày giỗ
@@ -376,6 +383,9 @@ export function EventForm() {
         </aside>
       </form>
 
+      {data && (
+        <RemindDialog open={remindOpen} eventId={data.event.id} familyId={data.event.familyId} fullName={data.event.fullName} onClose={() => setRemindOpen(false)} />
+      )}
       <ConfirmDialog open={confirmDelete} title="Xóa ngày giỗ này?" confirmLabel="Xóa" danger onConfirm={remove} onCancel={() => setConfirmDelete(false)}>
         Ngày giỗ của <b>{form.fullName}</b> sẽ bị xóa và không còn được nhắc. Lịch sử đã gửi vẫn được giữ lại.
       </ConfirmDialog>

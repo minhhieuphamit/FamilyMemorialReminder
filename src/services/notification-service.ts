@@ -6,14 +6,14 @@ import { listNotificationChats } from '../database/chats-repo';
 import { listEvents } from '../database/events-repo';
 import { claimReminders, insertResendLogs, markLogsFailed, markLogsSent, type ClaimRequest } from '../database/logs-repo';
 import { getNotificationsEnabled, listFamilyCronConfigs, listReminderSettings, type FamilyCronConfig } from '../database/settings-repo';
-import type { Channel, CronRunResult, MemorialEvent, NotificationChat } from '../types/domain';
+import type { Channel, CronRunResult, ManualSendResult, MemorialEvent, NotificationChat, NotificationSource } from '../types/domain';
 import { addDays, diffDays, todayInVietnam, type ISODate } from '../utils/dates';
 import { BotApiError } from './bot-api';
 import { cardCaption, type CardProvider } from './card-image';
-import type { Senders } from './channel-senders';
+import type { ChannelSender, Senders } from './channel-senders';
 import { filterByScope } from './memorial-service';
 import { chunkReminders, formatReminderMessage, type ReminderItem } from './message-format';
-import { occurrencesBetween } from './occurrences';
+import { nextOccurrence, occurrencesBetween } from './occurrences';
 
 /** Nhắc nhở đến hạn hôm nay, theo mốc riêng của ngày giỗ hoặc mốc chung. */
 export function findDueReminders(events: MemorialEvent[], defaultOffsets: number[], today: ISODate): ReminderItem[] {
@@ -53,6 +53,72 @@ export function dedupeKey(item: ReminderItem, channel: Channel, chatId: string):
 export function remindersForChat(due: ReminderItem[], chat: NotificationChat): ReminderItem[] {
   const visible = new Set(filterByScope(due.map((item) => item.event), chat).map((event) => event.id));
   return due.filter((item) => visible.has(item.event.id));
+}
+
+function claimRequest(item: ReminderItem, chat: NotificationChat, today: ISODate): ClaimRequest {
+  return {
+    dedupeKey: dedupeKey(item, chat.channel, chat.chatId),
+    eventId: item.event.id,
+    eventName: item.event.fullName,
+    occurrenceDate: item.occurrence.solarDate,
+    daysBefore: item.daysBefore,
+    scheduledDate: today,
+    channel: chat.channel,
+    chatId: chat.chatId,
+    chatTitle: chat.title,
+    familyId: item.event.familyId,
+  };
+}
+
+/**
+ * Gửi các nhắc đã giành được dòng lịch sử tới một chat rồi ghi kết quả vào từng dòng.
+ * Ưu tiên ảnh thiệp, mỗi ngày giỗ một ảnh. Không tạo hay gửi được ảnh thì gửi bằng chữ: nhắc không bao giờ bị mất vì ảnh.
+ */
+async function deliver(
+  db: D1Database,
+  sender: ChannelSender,
+  chat: NotificationChat,
+  items: ReminderItem[],
+  logIds: Map<string, number>,
+  ctx: { imageUrls: Map<string, string | null>; cards?: CardProvider | null; now: Date },
+): Promise<{ sent: number; failed: number; error?: string }> {
+  const logId = (item: ReminderItem) => logIds.get(dedupeKey(item, chat.channel, chat.chatId))!;
+  const outcome: { sent: number; failed: number; error?: string } = { sent: 0, failed: 0 };
+  const asText: ReminderItem[] = [];
+  for (const item of items) {
+    const key = `${item.event.id}:${item.occurrence.solarDate}:${item.daysBefore}`;
+    if (!ctx.imageUrls.has(key)) ctx.imageUrls.set(key, sender.sendPhoto && ctx.cards ? await ctx.cards.imageUrlFor(item) : null);
+    const imageUrl = ctx.imageUrls.get(key);
+    if (!imageUrl || !sender.sendPhoto) {
+      asText.push(item);
+      continue;
+    }
+    try {
+      const messageId = await sender.sendPhoto(chat.chatId, imageUrl, cardCaption(item));
+      await markLogsSent(db, [logId(item)], messageId, ctx.now);
+      outcome.sent += 1;
+    } catch (err) {
+      console.warn(`Gửi ảnh thiệp thất bại cho ${chat.channel} ${chat.chatId}, chuyển sang chữ: ${err instanceof Error ? err.message : String(err)}`);
+      asText.push(item);
+    }
+  }
+
+  for (const chunk of chunkReminders(asText, sender.messageLimit)) {
+    const ids = chunk.map(logId);
+    try {
+      const messageId = await sender.send(chat.chatId, formatReminderMessage(chunk));
+      await markLogsSent(db, ids, messageId, ctx.now);
+      outcome.sent += chunk.length;
+    } catch (err) {
+      const retryable = err instanceof BotApiError ? err.retryable : true;
+      const message = err instanceof Error ? err.message : String(err);
+      await markLogsFailed(db, ids, message, retryable);
+      outcome.failed += chunk.length;
+      outcome.error = message;
+      console.error(`Gửi nhắc thất bại cho ${chat.channel} ${chat.chatId}: ${message}`);
+    }
+  }
+  return outcome;
 }
 
 /** Nhắc đến hạn trong ngày `day` (đã áp cấu hình gia đình) cùng danh sách chat nhận thông báo. */
@@ -108,62 +174,58 @@ export async function runReminders(
   if (chats.length === 0) return { ...result, note: 'Chưa có Chat ID nhận thông báo' };
 
   const imageUrls = new Map<string, string | null>();
+  const source: NotificationSource = options.force ? 'manual' : 'cron';
   for (const chat of chats) {
-    const sender = senders[chat.channel]!;
     const forChat = remindersForChat(due, chat);
-    const requests: ClaimRequest[] = forChat.map((item) => ({
-      dedupeKey: dedupeKey(item, chat.channel, chat.chatId),
-      eventId: item.event.id,
-      eventName: item.event.fullName,
-      occurrenceDate: item.occurrence.solarDate,
-      daysBefore: item.daysBefore,
-      scheduledDate: today,
-      channel: chat.channel,
-      chatId: chat.chatId,
-      familyId: item.event.familyId,
-    }));
-    const claimed = await claimReminders(db, requests, now);
+    const requests = forChat.map((item) => claimRequest(item, chat, today));
+    const claimed = await claimReminders(db, requests, now, source);
     if (options.force) {
       const resends = await insertResendLogs(db, requests.filter((r) => !claimed.has(r.dedupeKey)), now);
       resends.forEach((id, key) => claimed.set(key, id));
     }
     const toSend = forChat.filter((item) => claimed.has(dedupeKey(item, chat.channel, chat.chatId)));
     result.skipped += forChat.length - toSend.length;
-
-    // Ưu tiên ảnh thiệp, mỗi ngày giỗ một ảnh. Không tạo hay gửi được ảnh thì gửi bằng chữ: nhắc không bao giờ bị mất vì ảnh.
-    const asText: ReminderItem[] = [];
-    for (const item of toSend) {
-      const key = `${item.event.id}:${item.occurrence.solarDate}:${item.daysBefore}`;
-      if (!imageUrls.has(key)) imageUrls.set(key, sender.sendPhoto && options.cards ? await options.cards.imageUrlFor(item) : null);
-      const imageUrl = imageUrls.get(key);
-      if (!imageUrl || !sender.sendPhoto) {
-        asText.push(item);
-        continue;
-      }
-      try {
-        const messageId = await sender.sendPhoto(chat.chatId, imageUrl, cardCaption(item));
-        await markLogsSent(db, [claimed.get(dedupeKey(item, chat.channel, chat.chatId))!], messageId, now);
-        result.sent += 1;
-      } catch (err) {
-        console.warn(`Gửi ảnh thiệp thất bại cho ${chat.channel} ${chat.chatId}, chuyển sang chữ: ${err instanceof Error ? err.message : String(err)}`);
-        asText.push(item);
-      }
-    }
-
-    for (const chunk of chunkReminders(asText, sender.messageLimit)) {
-      const ids = chunk.map((item) => claimed.get(dedupeKey(item, chat.channel, chat.chatId))!);
-      try {
-        const messageId = await sender.send(chat.chatId, formatReminderMessage(chunk));
-        await markLogsSent(db, ids, messageId, now);
-        result.sent += chunk.length;
-      } catch (err) {
-        const retryable = err instanceof BotApiError ? err.retryable : true;
-        const message = err instanceof Error ? err.message : String(err);
-        await markLogsFailed(db, ids, message, retryable);
-        result.failed += chunk.length;
-        console.error(`Gửi nhắc thất bại cho ${chat.channel} ${chat.chatId}: ${message}`);
-      }
-    }
+    const delivered = await deliver(db, senders[chat.channel]!, chat, toSend, claimed, { imageUrls, cards: options.cards, now });
+    result.sent += delivered.sent;
+    result.failed += delivered.failed;
   }
   return result;
+}
+
+export class ManualReminderError extends Error {}
+
+/**
+ * Gửi ngay nhắc của lần giỗ sắp tới (tính cả hôm nay) tới các chat đã chọn, không cần đúng mốc nhắc.
+ * Nhắc này chưa từng gửi tới chat thì dùng chung dòng lịch sử với cron, nên cron trong ngày không gửi thêm;
+ * đã gửi rồi thì ghi thêm một dòng mới, như nút Chạy ngay.
+ */
+export async function sendManualReminder(
+  db: D1Database,
+  senders: Senders,
+  event: MemorialEvent,
+  chats: NotificationChat[],
+  now: Date,
+  cards: CardProvider | null = null,
+): Promise<ManualSendResult[]> {
+  const today = todayInVietnam(now);
+  const occurrence = nextOccurrence(event, today);
+  if (!occurrence) throw new ManualReminderError('Ngày giỗ này chưa có ngày dương lịch sắp tới để nhắc');
+  const item: ReminderItem = { event, occurrence, daysBefore: diffDays(today, occurrence.solarDate) };
+
+  const imageUrls = new Map<string, string | null>();
+  const results: ManualSendResult[] = [];
+  for (const chat of chats) {
+    const base = { chatRowId: chat.id, channel: chat.channel, title: chat.title };
+    const sender = senders[chat.channel];
+    if (!sender) {
+      results.push({ ...base, ok: false, error: `Chưa cấu hình token cho ${chat.channel}` });
+      continue;
+    }
+    const request = claimRequest(item, chat, today);
+    const logIds = await claimReminders(db, [request], now, 'manual');
+    if (!logIds.has(request.dedupeKey)) (await insertResendLogs(db, [request], now)).forEach((id, key) => logIds.set(key, id));
+    const outcome = await deliver(db, sender, chat, [item], logIds, { imageUrls, cards, now });
+    results.push(outcome.sent > 0 ? { ...base, ok: true } : { ...base, ok: false, error: outcome.error });
+  }
+  return results;
 }
